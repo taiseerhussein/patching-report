@@ -1,0 +1,75 @@
+---
+# Job template 3: run after the patch job, even if it fails.
+- name: Capture post-patching RPM inventory
+  hosts: "{{ dynamic_inventory_group | default('all') }}"
+  gather_facts: false
+  become: true
+  tasks:
+    - name: Query installed RPM name/version/release/architecture
+      ansible.builtin.command:
+        argv:
+          - rpm
+          - -qa
+          - --qf
+          - "%{NAME}|%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\\n"
+      register: post_rpm_query
+      changed_when: false
+      failed_when: false
+
+- name: Capture post-patching Satellite state and publish workflow artifact
+  hosts: localhost
+  gather_facts: false
+  vars:
+    assessment_hosts: "{{ query('ansible.builtin.inventory_hostnames', dynamic_inventory_group | default('all')) }}"
+  tasks:
+    - name: Verify pre-patching baseline exists
+      ansible.builtin.assert:
+        that:
+          - pre_patch_snapshot is defined
+        fail_msg: "Missing pre_patch_snapshot: run this job in the same workflow after the pre-patching job."
+
+    - name: Validate injected Satellite credential environment
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.env', 'SATELLITE_SERVER_URL') | length > 0
+          - lookup('ansible.builtin.env', 'SATELLITE_USERNAME') | length > 0
+          - lookup('ansible.builtin.env', 'SATELLITE_PASSWORD') | length > 0
+        fail_msg: "Satellite credential environment is missing; attach your existing custom Satellite credential to this job template."
+        success_msg: "Satellite connection environment is present."
+      no_log: true
+
+    - name: Query Satellite installable errata after patching
+      redhat.satellite.host_errata_info:
+        # Connection settings are read automatically from the AAP credential
+        # environment variables: SATELLITE_SERVER_URL, SATELLITE_USERNAME,
+        # SATELLITE_PASSWORD and SATELLITE_VALIDATE_CERTS.
+        host: "{{ hostvars[item].satellite_host_name | default(item) }}"
+      loop: "{{ assessment_hosts }}"
+      loop_control:
+        label: "{{ item }}"
+      register: post_satellite_results
+      failed_when: false
+      no_log: true
+
+    - name: Create initial post-patching records
+      ansible.builtin.set_fact:
+        post_records: "{{ post_records | default({}) | combine({item: {'rpm_ok': (hostvars[item].post_rpm_query is defined and (hostvars[item].post_rpm_query.rc | default(1) | int) == 0), 'rpms': (hostvars[item].post_rpm_query.stdout_lines | default([]) | sort), 'satellite_ok': false, 'errata': []}}) }}"
+      loop: "{{ assessment_hosts }}"
+
+    - name: Add Satellite results to the post-patching records
+      ansible.builtin.set_fact:
+        post_records: "{{ post_records | combine({item.item: (post_records[item.item] | combine({'satellite_ok': (not (item.failed | default(false)) and item.host_errata is defined), 'errata': (item.host_errata | default([]))}))}) }}"
+      loop: "{{ post_satellite_results.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Publish post-patching snapshot to downstream workflow nodes
+      ansible.builtin.set_stats:
+        data:
+          post_patch_snapshot: "{{ post_records }}"
+        per_host: false
+        aggregate: false
+
+    - name: Show post-patching collection summary
+      ansible.builtin.debug:
+        msg: "Post-patching snapshot collected for {{ assessment_hosts | length }} inventory hosts."

@@ -1,0 +1,55 @@
+---
+# Job template 4: compare snapshots and produce a CSV inside the execution environment.
+# This is a state comparison, not an independently verified Satellite Applied Errata history.
+- name: Generate pre/post patching comparison
+  hosts: localhost
+  gather_facts: false
+  vars:
+    report_file: "/tmp/patch_comparison_{{ awx_workflow_job_id | default('manual') }}.csv"
+  tasks:
+    - name: Verify both snapshots were propagated
+      ansible.builtin.assert:
+        that:
+          - pre_patch_snapshot is defined
+          - post_patch_snapshot is defined
+        fail_msg: "Missing snapshot. Check workflow links and set_stats artifacts."
+
+    - name: Build per-host comparisons
+      ansible.builtin.set_fact:
+        comparison: "{{ comparison | default({}) | combine({item: {'rpm_valid': rpm_valid, 'satellite_valid': satellite_valid, 'rpm_added': (new_rpms | difference(old_rpms) | sort) if rpm_valid else [], 'rpm_removed': (old_rpms | difference(new_rpms) | sort) if rpm_valid else [], 'errata_before': (old_ids | length) if satellite_valid else none, 'errata_after': (new_ids | length) if satellite_valid else none, 'errata_cleared': (old_ids | difference(new_ids) | sort) if satellite_valid else [], 'errata_new': (new_ids | difference(old_ids) | sort) if satellite_valid else [], 'errata_remaining': new_ids if satellite_valid else []}}) }}"
+      vars:
+        before: "{{ pre_patch_snapshot[item] | default({}) }}"
+        after: "{{ post_patch_snapshot[item] | default({}) }}"
+        rpm_valid: "{{ (before.rpm_ok | default(false) | bool) and (after.rpm_ok | default(false) | bool) }}"
+        satellite_valid: "{{ (before.satellite_ok | default(false) | bool) and (after.satellite_ok | default(false) | bool) }}"
+        old_rpms: "{{ before.rpms | default([]) }}"
+        new_rpms: "{{ after.rpms | default([]) }}"
+        old_ids: "{{ before.errata | default([]) | map(attribute='errata_id') | select('defined') | unique | list }}"
+        new_ids: "{{ after.errata | default([]) | map(attribute='errata_id') | select('defined') | unique | list }}"
+      loop: "{{ (pre_patch_snapshot.keys() | list) | union(post_patch_snapshot.keys() | list) | sort }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Write comparison CSV
+      ansible.builtin.copy:
+        dest: "{{ report_file }}"
+        mode: "0600"
+        content: |
+          Host,RPM Collection,Added/Changed RPM NEVRAs,Removed/Old RPM NEVRAs,Satellite Collection,Errata Before,Errata After,No Longer Installable IDs,Newly Installable IDs,Still Installable IDs
+          {% for hostname, r in comparison | dictsort %}
+          "{{ hostname | replace('"','""') }}","{{ 'OK' if r.rpm_valid else 'Unavailable' }}","{{ (r.rpm_added | join('; ')) | replace('"','""') }}","{{ (r.rpm_removed | join('; ')) | replace('"','""') }}","{{ 'OK' if r.satellite_valid else 'Unavailable' }}","{{ r.errata_before if r.satellite_valid else 'N/A' }}","{{ r.errata_after if r.satellite_valid else 'N/A' }}","{{ r.errata_cleared | join('; ') }}","{{ r.errata_new | join('; ') }}","{{ r.errata_remaining | join('; ') }}"
+          {% endfor %}
+
+    - name: Print report CSV to AAP job output for initial testing
+      ansible.builtin.command:
+        argv: [cat, "{{ report_file }}"]
+      register: report_output
+      changed_when: false
+
+    - name: Show report
+      ansible.builtin.debug:
+        msg: "{{ report_output.stdout }}"
+
+    - name: Show runtime file location
+      ansible.builtin.debug:
+        msg: "Report in this job's ephemeral execution environment: {{ report_file }}"
